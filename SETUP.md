@@ -211,3 +211,14 @@ Successful reads now cache an account-scoped snapshot including reservations, ca
 GitHub Pages may cache HTML for ten minutes, and an already open tab otherwise retains its loaded code. The website checks `release.json` on return to the tab and periodically, then offers an explicit reload. Reload is disabled while a form or item dialog is open so entered data is preserved. A tab loaded before this fix needs one manual refresh using a fresh query string, such as `?refresh=20261124`.
 
 For each frontend release, update the version in `client-state.js`, `release.json`, and the local JavaScript asset query strings in `index.html` together. Run `npm run check`, `npm test`, and `npm run test:browser` before publishing; version agreement is tested. This frontend fix requires no spreadsheet migration or Apps Script deployment. Keep the existing backend endpoint and Slack Script Properties.
+
+
+## Order receiving and cancellation — December 7, 2026
+
+Production backend: version **41**, retaining the existing deployment URL; version 40 remains available. Frontend release: `2026-12-07.1`.
+
+- Administrators and the request's recorded `requestedByEmail` may receive an Ordered request. Other members cannot receive it; missing historical requester emails require an administrator.
+- Members must create inventory or restock an existing item. Only administrators may select `mode: "none"` to receive without inventory. That mode still atomically records a receipt, delivery, audit entry, and Received status, retaining the purchase link/image. Its receipt has empty item/quantity arrays. Retries do not duplicate receipts or deliveries.
+- `cancelOrder` takes `orderId`. Administrators and the recorded requester may cancel Pending or Approved requests. Cancelled orders stay in completed history; retries are safe. Placed and completed requests cannot be moved backwards to bypass cancellation restrictions, and ordinary edits cannot reopen them.
+- Deploy the updated `google-apps-script.js` to a new version of the existing web-app deployment before publishing the frontend. No schema migration, manifest changes, or Slack configuration changes are required. Existing notification modes apply to receiving and cancellation.
+- Validation: backend permission, atomicity, retry, and transition tests; browser workflows for administrator, requester, and unrelated member (`npm run test:browser`). Signed-in production inspection uses open/cancel forms only, without receiving or cancelling actual lab purchases.

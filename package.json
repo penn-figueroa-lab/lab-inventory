@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.cjs",
-    "test:browser": "node tests/browser.cjs",
+    "test:browser": "node tests/browser.cjs && node tests/orders-browser.cjs",
     "check": "node --check google-apps-script.js && node tests/check-jsx.cjs"
   },
   "devDependencies": {

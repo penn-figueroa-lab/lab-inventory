@@ -8,7 +8,7 @@ test('receipt commits links, images, delivery and status exactly once after retr
 test('failed batch produces no receipt, stock, delivery or order transition',()=>{const h=harness();h.order();h.fault.batch=true;assert.ok(h.post('receiveOrder',received()).error);assert.equal(h.rows('Items').length,0);assert.equal(h.rows('Orders')[0].status,'Ordered');assert.equal(h.rows('Deliveries').length,0);h.fault.batch=false;ok(h.post('receiveOrder',received()));});
 test('restock preserves metadata and retries cannot double-add quantity',()=>{const h=harness();h.item({link:'https://old.example',img:'https://old.example/a.jpg',serial:'00001'});h.order();const payload=received({mode:'restock',itemId:'item1'});ok(h.post('receiveOrder',payload));ok(h.post('receiveOrder',payload));const i=h.rows('Items')[0];assert.equal(i.qty,3);assert.equal(i.link,'https://old.example');assert.equal(i.serial,'00001');});
 test('individual receipts generate distinct labels, stable string IDs and serials',()=>{const h=harness();h.order();const r=ok(h.post('receiveOrder',received({mode:'individual',serials:['001','002']})));assert.equal(r.items.length,2);assert.notEqual(r.items[0].displayId,r.items[1].displayId);assert.equal(r.items[0].serial,'001');assert.equal(typeof r.items[0].id,'string');});
-test('received orders cannot be reopened or edited to bypass receiving',()=>{const h=harness();h.order();assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Received'}).error);assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Approved'},'member@engineering.upenn.edu').error);assert.ok(h.post('updateOrder',{order:{id:'order1',status:'Received'}},'member@engineering.upenn.edu').error);assert.ok(h.post('receiveOrder',received(),'member@engineering.upenn.edu').error);});
+test('received orders cannot be reopened or edited to bypass receiving',()=>{const h=harness();h.order();assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Received'}).error);assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Approved'},'member@engineering.upenn.edu').error);assert.ok(h.post('updateOrder',{order:{id:'order1',status:'Received'}},'member@engineering.upenn.edu').error);assert.ok(h.post('receiveOrder',received(),'other@engineering.upenn.edu').error);});
 test('receipt validation rejects unsafe media, empty locations and incompatible restock units',()=>{const h=harness();h.order();h.item();assert.ok(h.post('receiveOrder',received({item:{name:'Robot',qty:1,loc:'A',link:'javascript:alert(1)'}})).error);assert.ok(h.post('receiveOrder',received({item:{name:'Robot',qty:1}})).error);assert.ok(h.post('receiveOrder',received({mode:'restock',itemId:'item1',item:{qty:1,unit:'boxes'}})).error);assert.equal(h.rows('Receipts').length,0);});
 test('consumable deductions are idempotent and never go negative',()=>{const h=harness();h.item({consumable:true,qty:3});const payload={itemId:'item1',qty:2,requestId:'use1'};ok(h.post('useConsumable',payload));ok(h.post('useConsumable',payload));assert.equal(h.rows('Items')[0].qty,1);assert.ok(h.post('useConsumable',{...payload,requestId:'use2'}).error);});
 test('quantity conflicts apply to Shared equipment and adjacent bookings are allowed',()=>{const h=harness();h.item({shared:true,qty:2});ok(h.post('createReservation',booking()));ok(h.post('createReservation',booking()));assert.ok(h.post('createReservation',booking()).error);ok(h.post('createReservation',booking({startLocal:'2030-03-01T11:00',endLocal:'2030-03-01T12:00'})));assert.equal(h.rows('Reservations').length,3);});
@@ -50,4 +50,36 @@ test('confirmed indefinite loans block booking and deletion until an explicit re
  const h=harness();h.context.Session={getActiveUser:()=>({getEmail:()=> 'admin@engineering.upenn.edu'})};h.item({status:'In Use'});h.context.recordConfirmedIndefiniteLoan({spreadsheetId:'test-sheet',itemId:'item1',borrower:'Shafagh',note:'Confirmed by lab admin'});
  assert.equal(h.context.migrationReport_().blockedItemIds.length,0);assert.ok(h.post('createReservation',booking()).error);assert.ok(h.post('deleteItem',{itemId:'item1'}).error);assert.equal(h.rows('Items')[0].usedBy[0],'Shafagh');
  ok(h.post('updateItem',{item:{id:'item1',status:'Available'}}));assert.equal(h.rows('Items')[0].usedBy.length,0);ok(h.post('createReservation',booking()));assert.equal(h.rows('Reservations').length,1);
+});
+
+test('requester receives own order with mandatory inventory; other members and forged identities fail',()=>{
+ const h=harness();h.order();
+ for(const email of ['other@engineering.upenn.edu','']) if(email) assert.ok(h.post('receiveOrder',received(),email).error);
+ assert.ok(h.post('receiveOrder',received({mode:'none',admin:true}),'member@engineering.upenn.edu').error);
+ assert.ok(h.post('receiveOrder',received({item:{qty:2}}),'member@engineering.upenn.edu').error);
+ const r=ok(h.post('receiveOrder',received(),'member@engineering.upenn.edu'));assert.equal(r.receipt.email,'member@engineering.upenn.edu');assert.equal(r.items.length,1);
+ ok(h.post('receiveOrder',received(),'member@engineering.upenn.edu'));assert.equal(h.rows('Receipts').length,1);
+ assert.ok(h.post('receiveOrder',received(),'other@engineering.upenn.edu').error);
+});
+test('admin receipt without inventory is atomic, audited, and idempotent',()=>{
+ const h=harness();h.order();h.item();const before=JSON.stringify(h.rows('Items'));const payload={orderId:'order1',mode:'none'};
+ h.fault.batch=true;assert.ok(h.post('receiveOrder',payload).error);assert.equal(h.rows('Orders')[0].status,'Ordered');assert.equal(h.rows('Receipts').length,0);assert.equal(h.rows('Deliveries').length,0);
+ h.fault.batch=false;const r=ok(h.post('receiveOrder',payload));assert.equal(r.items.length,0);assert.equal(r.receipt.mode,'none');assert.equal(r.receipt.itemIds,'[]');assert.equal(r.receipt.quantities,'[]');assert.equal(r.order.status,'Received');assert.equal(JSON.stringify(h.rows('Items')),before);assert.equal(h.rows('Deliveries').length,1);assert.ok(h.rows('AuditLog').some(a=>a.details.includes('mode:none')));
+ assert.equal(ok(h.post('receiveOrder',payload)).receipt.id,r.receipt.id);assert.equal(h.rows('Deliveries').length,1);
+});
+test('admin and requester cancel only pre-purchase orders, keeping history and retry safety',()=>{
+ for(const status of ['Pending','Approved'])for(const email of ['admin@engineering.upenn.edu','member@engineering.upenn.edu']) {
+  const h=harness();h.order({status});assert.ok(h.post('cancelOrder',{orderId:'order1'},'other@engineering.upenn.edu').error);
+  const r=ok(h.post('cancelOrder',{orderId:'order1'},email));assert.equal(r.order.status,'Cancelled');ok(h.post('cancelOrder',{orderId:'order1'},email));assert.equal(h.rows('Orders').length,1);assert.equal(h.rows('AuditLog').filter(a=>a.action==='CancelOrder').length,1);
+  assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Ordered'}).error);assert.ok(h.post('updateOrder',{order:{id:'order1',item:'Reopened'}}).error);assert.ok(h.post('receiveOrder',received()).error);
+ }
+ for(const status of ['Ordered','Received','Rejected'])for(const email of ['admin@engineering.upenn.edu','member@engineering.upenn.edu']){const h=harness();h.order({status});assert.ok(h.post('cancelOrder',{orderId:'order1'},email).error);assert.equal(h.rows('Orders')[0].status,status);}
+});
+test('cancellation rolls back on failure and cannot bypass purchase transitions',()=>{
+ const h=harness();h.order({status:'Approved'});h.fault.batch=true;assert.ok(h.post('cancelOrder',{orderId:'order1'}).error);assert.equal(h.rows('Orders')[0].status,'Approved');assert.equal(h.rows('AuditLog').length,0);h.fault.batch=false;
+ assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Ordered'},'member@engineering.upenn.edu').error);
+ ok(h.post('updateOrderStatus',{orderId:'order1',status:'Ordered'}));assert.ok(h.post('cancelOrder',{orderId:'order1'}).error);assert.ok(h.post('updateOrderStatus',{orderId:'order1',status:'Approved'}).error);assert.ok(h.post('deleteOrder',{orderId:'order1'}).error);
+});
+test('missing requester identity never grants receive or cancel access to a member',()=>{
+ for(const status of ['Pending','Ordered']){const h=harness();h.order({requestedByEmail:'',status});assert.ok(h.post('receiveOrder',received(),'member@engineering.upenn.edu').error);assert.ok(h.post('cancelOrder',{orderId:'order1'},'member@engineering.upenn.edu').error);}
 });

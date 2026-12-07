@@ -735,7 +735,7 @@ function doPost(e) {
     for (let i = 1; i < data.length; i++) {
       if (idsMatch(data[i][idCol], o.id)) {
         const oldStatus = data[i][headers.indexOf("status")];
-        if (oldStatus === "Received") throw new Error("Received orders are retained as purchase history; edit inventory metadata instead.");
+        if (["Received","Cancelled","Rejected"].includes(oldStatus)) throw new Error("Completed orders are retained as history and cannot be edited.");
         if (o.status !== undefined && o.status !== oldStatus) throw new Error("Use the admin status action; receiving requires confirmation.");
         const reqEmailCol = headers.indexOf("requestedByEmail");
         const reqEmail = reqEmailCol >= 0 ? String(data[i][reqEmailCol] || "") : "";
@@ -779,7 +779,10 @@ function doPost(e) {
 
     for (let i = 1; i < data.length; i++) {
       if (idsMatch(data[i][idCol], orderId)) {
-        if (data[i][statusCol] === "Received") throw new Error("A received order cannot be reopened.");
+        const oldStatus = String(data[i][statusCol]);
+        if (oldStatus === newStatus) return jsonResponse({ok:true});
+        if (!["Pending","Approved"].includes(oldStatus)) throw new Error("Placed or completed orders cannot be reopened or moved backwards.");
+        if (!(oldStatus === "Pending" ? ["Approved","Rejected"] : ["Ordered","Rejected"]).includes(newStatus)) throw new Error("Invalid order status transition");
         sheet.getRange(i + 1, statusCol + 1).setValue(newStatus);
         var orderItem = data[i][itemCol] || "";
         sendSlack("📋", "Order Status Updated: " + orderItem, null, ["*New Status*\n" + newStatus, "*Updated by*\n" + userName]);
@@ -797,7 +800,7 @@ function doPost(e) {
     }
     const orderId = body.orderId;
     const existingOrder = sheetToJson(getSheet("Orders")).find(x => String(x.id) === String(orderId));
-    if (existingOrder && existingOrder.receiptId) throw new Error("Received orders are retained for receipt history.");
+    if (existingOrder && (existingOrder.receiptId || ["Ordered","Received","Cancelled"].includes(existingOrder.status))) throw new Error("Placed and completed orders are retained for history.");
     const sheet = getSheet("Orders");
     const data = sheet.getDataRange().getValues();
     const headers = data[0];
@@ -1071,17 +1074,18 @@ function nextLabel_(items, cat) {
   return prefix + "-" + String(max+1).padStart(6,"0");
 }
 function receiveOrder_(body, user, admin) {
-  if (!admin) throw new Error("Only admins can receive orders");
   const order = findId_("Orders", body.orderId);
   if (!order) throw new Error("Order not found");
+  if (!admin && (!order.requestedByEmail || order.requestedByEmail !== user.email)) throw new Error("Only the requester or an admin can receive this order");
+  if (body.mode === "none" && !admin) throw new Error("Only admins can receive without adding inventory");
   if (order.receiptId) {
     const receipt = findId_("Receipts", order.receiptId);
     return {ok:true, receipt, order, items:JSON.parse(receipt.itemIds).map(id=>findId_("Items", id)), deliveries:rows_("Deliveries").filter(d=>d.receiptId===order.receiptId)};
   }
   if (order.status !== "Ordered") throw new Error("Only an Ordered request can be received. Legacy Received requests require admin reconciliation.");
   const f=body.item || {}, mode=body.mode || "new", receiptId=newId_(), items=rows_("Items"), changes=[], saved=[];
-  if (!["new","individual","restock"].includes(mode)) throw new Error("Invalid receiving mode");
-  if (!(Number(f.qty)>0) || !Number.isFinite(Number(f.qty))) throw new Error("Inventory quantity must be positive");
+  if (!["new","individual","restock","none"].includes(mode)) throw new Error("Invalid receiving mode");
+  if (mode !== "none" && (!(Number(f.qty)>0) || !Number.isFinite(Number(f.qty)))) throw new Error("Inventory quantity must be positive");
   if (mode === "restock") {
     const existing=findId_("Items",body.itemId);
     if (!existing) throw new Error("Choose an existing inventory item");
@@ -1091,7 +1095,7 @@ function receiveOrder_(body, user, admin) {
     if(body.replaceMetadata) { updated.link=f.link || ""; updated.img=f.img || ""; }
     else { if(!updated.link) updated.link=order.link || ""; if(!updated.img) updated.img=order.img || ""; }
     validateItem_(updated); saved.push(updated); changes.push({sheet:"Items",id:existing.id,object:updated});
-  } else {
+  } else if (mode !== "none") {
     if (!String(f.loc||"").trim()) throw new Error("Location is required");
     const count=mode==="individual" ? Number(f.qty) : 1;
     if (!Number.isInteger(count) || count<1 || count>200 || (mode==="individual" && f.consumable)) throw new Error("Individual tracking requires 1–200 non-consumable units");
@@ -1104,10 +1108,21 @@ function receiveOrder_(body, user, admin) {
   const delivery={id:newId_(),item:order.item,qty:Number(order.qty),unit:order.unit,from:order.store,receivedBy:user.name||user.email,date:Utilities.formatDate(new Date(),LAB_TZ,"yyyy-MM-dd"),tracking:body.tracking||"",status:"Logged",orderId:String(order.id),receiptId};
   const receipt={id:receiptId,orderId:String(order.id),itemIds:JSON.stringify(saved.map(i=>String(i.id))),quantities:JSON.stringify(saved.map(i=>mode==="restock"?Number(f.qty):i.qty)),date:new Date().toISOString(),email:user.email,mode,link:order.link||"",img:order.img||""};
   const updatedOrder=Object.assign({},order,{status:"Received",receiptId});
-  changes.push({sheet:"Orders",id:order.id,object:updatedOrder},{sheet:"Deliveries",object:delivery},{sheet:"Receipts",object:receipt},auditChange_(user,"ReceiveOrder",order.item+" | receipt:"+receiptId));
+  changes.push({sheet:"Orders",id:order.id,object:updatedOrder},{sheet:"Deliveries",object:delivery},{sheet:"Receipts",object:receipt},auditChange_(user,"ReceiveOrder",order.item+" | receipt:"+receiptId+" | mode:"+mode));
   atomicWrite_(changes);
-  sendSlack("🚚","Order Received: "+order.item,null,["*Qty*\n"+order.qty+" "+order.unit,"*Received by*\n"+(user.name||user.email),"*Inventory labels*\n"+saved.map(i=>i.displayId).join(", ")]);
+  sendSlack("🚚","Order Received: "+order.item,null,["*Qty*\n"+order.qty+" "+order.unit,"*Received by*\n"+(user.name||user.email),"*Inventory*\n"+(mode==="none"?"Not added (admin decision)":saved.map(i=>i.displayId).join(", "))]);
   return {ok:true,receipt,order:updatedOrder,items:saved,deliveries:[delivery]};
+}
+function cancelOrder_(body,user,admin) {
+  const order=findId_("Orders",body.orderId);
+  if(!order) throw new Error("Order not found");
+  if(!admin && (!order.requestedByEmail || order.requestedByEmail!==user.email)) throw new Error("Only the requester or an admin can cancel this order");
+  if(order.status==="Cancelled") return {ok:true,order};
+  if(!["Pending","Approved"].includes(order.status) || order.receiptId) throw new Error("Only Pending or Approved requests can be cancelled. This order may already have been placed; refresh to check its status.");
+  const updated=Object.assign({},order,{status:"Cancelled"});
+  atomicWrite_([{sheet:"Orders",id:order.id,object:{status:"Cancelled"}},auditChange_(user,"CancelOrder",order.item+" | order:"+order.id+" | previous status:"+order.status)]);
+  sendSlack("🚫","Order Cancelled: "+order.item,null,["*Cancelled by*\n"+(user.name||user.email)]);
+  return {ok:true,order:updated};
 }
 function useConsumable_(body,user) {
   const old=operation_(body.requestId,"useConsumable",user); if(old) return {ok:true,item:findId_("Items",old.itemId || old.item.id)};
@@ -1335,11 +1350,12 @@ function verifyLabTrackIntegrations() {
   Logger.log(JSON.stringify(report));return report;
 }
 function handleV2_(action,body,user,admin) {
-  const actions=["addIndividualItems","splitItem","receiveOrder","useConsumable","createReservation","updateReservation","cancelReservation","finishReservation","reconcileLegacy"];
+  const actions=["addIndividualItems","splitItem","receiveOrder","useConsumable","createReservation","updateReservation","cancelReservation","finishReservation","reconcileLegacy","cancelOrder"];
   if(!actions.includes(action)) return null;
   requireV2_();
   if(action==="addIndividualItems"||action==="splitItem") return individualItems_(action,body,user);
   if(action==="receiveOrder") return receiveOrder_(body,user,admin);
+  if(action==="cancelOrder") return cancelOrder_(body,user,admin);
   if(action==="useConsumable") return useConsumable_(body,user);
   if(action==="reconcileLegacy") {
     if(!admin) throw new Error("Admin only");

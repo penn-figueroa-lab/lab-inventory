@@ -1,6 +1,6 @@
 // Account-scoped, read-only fallback. Only authoritative complete reads are cached.
 (function(root){
-  const version="2026-11-24.2",key="labtrack_snapshot_v2";
+  const version="2026-12-07.1",key="labtrack_snapshot_v2";
   const validSnapshot=d=>!!d&&["items","orders","deliveries","checkouts","reservations"].every(k=>Array.isArray(d[k]))
     &&Number(d.capabilities?.version)>=2&&typeof d.capabilities.scheduling==="boolean"
     &&Array.isArray(d.migration?.issues)&&Array.isArray(d.migration?.blockedItemIds);
